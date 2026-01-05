@@ -1,0 +1,99 @@
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ========================
+    // 🔐 Helper Functions
+    // ========================
+    
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user matches a specific ID
+    function isUser(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Check if user is an Admin
+    function isAdmin() {
+      return isAuthenticated() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Check if user is either the Buyer or Seller in an order/deal
+    function isPartyToOrder(orderData) {
+      return isAuthenticated() && 
+        (request.auth.uid == orderData.buyerId || request.auth.uid == orderData.sellerId);
+    }
+
+    function notUpdating(field) {
+      return !(field in request.resource.data) || resource.data[field] == request.resource.data[field];
+    }
+
+    // ========================
+    // 📂 Collections Rules
+    // ========================
+
+    // 1️⃣ USERS Collection
+    match /users/{userId} {
+      allow get: if isUser(userId);
+      allow list: if isAdmin();
+      allow create: if isUser(userId);
+      allow update: if isUser(userId) && 
+        (!('role' in request.resource.data) || request.resource.data.role == resource.data.role);
+      allow delete: if false;
+    }
+
+    // 2️⃣ ORDERS Collection (Mapped from Schema: Order / previously 'deals')
+    match /orders/{orderId} {
+      allow read: if isPartyToOrder(resource.data) || isAdmin();
+
+      allow create: if isAuthenticated() && 
+        (request.resource.data.buyerId == request.auth.uid || request.resource.data.userId == request.auth.uid) &&
+        request.resource.data.status == 'pending';
+
+      allow update: if (isPartyToOrder(resource.data) || isAdmin()) &&
+        notUpdating('totalAmount') &&
+        notUpdating('buyerId');
+        
+      allow delete: if isAdmin();
+    }
+    
+    // 3️⃣ ORDER ITEMS Collection (New)
+    match /orderItems/{itemId} {
+      // Allow read if user can read the parent order
+      function getOrderData() {
+        return get(/databases/$(database)/documents/orders/$(resource.data.orderId)).data;
+      }
+      allow read: if isAuthenticated() && (isPartyToOrder(getOrderData()) || isAdmin());
+      
+      allow create: if isAuthenticated(); // Usually created alongside order
+      allow update, delete: if isAdmin();
+    }
+
+    // 4️⃣ PRODUCTS Collection (New)
+    match /products/{productId} {
+      allow read: if true; // Public read
+      allow create: if isAuthenticated();
+      allow update, delete: if isAuthenticated() && resource.data.sellerId == request.auth.uid;
+    }
+
+    // 5️⃣ DISPUTES Collection
+    match /disputes/{disputeId} {
+      function getOrderData() {
+        return get(/databases/$(database)/documents/orders/$(request.resource.data.mediationId)).data;
+      }
+      function getExistingOrderData() {
+        return get(/databases/$(database)/documents/orders/$(resource.data.mediationId)).data;
+      }
+
+      allow read: if isPartyToOrder(getExistingOrderData()) || isAdmin();
+      allow create: if isAuthenticated() && isPartyToOrder(getOrderData());
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+  }
+}
